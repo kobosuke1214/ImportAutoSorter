@@ -142,6 +142,34 @@ namespace ImportAutoSorter
             EnabledField != null && EnabledField.FieldType == typeof(int) &&
             IsFolderField != null && ExistsField != null && ChangedField != null;
 
+        private static readonly Func<List<EditorWindow>> ActiveWindows = CreateActiveWindowsGetter();
+
+        private static Func<List<EditorWindow>> CreateActiveWindowsGetter()
+        {
+            try
+            {
+                var getter = typeof(EditorWindow)
+                    .GetProperty("activeEditorWindows", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)?.GetGetMethod(true);
+                return getter == null ? null : (Func<List<EditorWindow>>)Delegate.CreateDelegate(typeof(Func<List<EditorWindow>>), getter);
+            }
+            catch (Exception)
+            {
+                return null; // 型が変わっていたら、下の全体検索を使う
+            }
+        }
+
+        // Resources.FindObjectsOfTypeAllは読み込み済みの全オブジェクトを調べるので、大きいプロジェクトでは0.2秒ごとに数ms止まる。
+        // Unityが持つ「開いているウィンドウの一覧」(内部API。2022.3.22f1で確認)を見る。無いUnityでは今までの探し方に戻る。
+        // 間隔を延ばす案は、チェックを外す前にImportを押せる時間が延びるので却下(2026-12-23)
+        private static EditorWindow FindOpenWindow(Type type)
+        {
+            var windows = ActiveWindows?.Invoke();
+            if (windows == null) return Resources.FindObjectsOfTypeAll(type).FirstOrDefault() as EditorWindow;
+            foreach (var w in windows)
+                if (w != null && type.IsInstanceOfType(w)) return w;
+            return null;
+        }
+
         private static void Poll()
         {
             if (!Enabled || EditorApplication.timeSinceStartup < nextPoll) return;
@@ -159,7 +187,7 @@ namespace ImportAutoSorter
 
             try
             {
-                var window = Resources.FindObjectsOfTypeAll(ImportWindowType).FirstOrDefault() as EditorWindow;
+                var window = FindOpenWindow(ImportWindowType);
                 if (window == null)
                 {
                     // ウィンドウ消失時は補助画面だけ閉じる(ドメインリロード後のハッシュ記録用SessionStateは完了イベントまで保持する)
@@ -168,7 +196,7 @@ namespace ImportAutoSorter
                         SavePendingGuids(current);
                         current = null;
                     }
-                    if (EditorWindow.HasOpenInstances<ImportAutoSorterGuardWindow>())
+                    if (FindOpenWindow(typeof(ImportAutoSorterGuardWindow)) != null)
                         ImportAutoSorterGuardWindow.CloseIfOpen();
                     return;
                 }
