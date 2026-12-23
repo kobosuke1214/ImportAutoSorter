@@ -88,7 +88,7 @@ namespace ImportAutoSorter
             "anim", "animation", "pose", "emote", "dance", "expression", "face", "afk", "表情", "ポーズ", "ダンス", "エモート",
         };
 
-        internal static ClassifyResult Classify(IEnumerable<string> rawPaths, string packageName = "")
+        internal static ClassifyResult Classify(IEnumerable<string> rawPaths, string packageName = "", string corpusRoot = null)
         {
             var result = new ClassifyResult();
             foreach (AssetGenre g in Enum.GetValues(typeof(AssetGenre))) result.scores[g] = 0;
@@ -297,7 +297,7 @@ namespace ImportAutoSorter
             }
 
             // ---------- 第3層: 補助キーワード（タイブレーク加点） ----------
-            string nameCorpus = BuildNameCorpus(paths, packageName);
+            string nameCorpus = BuildNameCorpus(paths, packageName, corpusRoot);
             if (ContainsAny(nameCorpus, HairKeywords)) AddScore(AssetGenre.Hair, 22, "名前に髪型系キーワードを検出");
             if (ContainsAny(nameCorpus, OutfitKeywords)) AddScore(AssetGenre.Outfit, 20, "名前に衣装系キーワードを検出");
             if (ContainsAny(nameCorpus, AccessoryKeywords)) AddScore(AssetGenre.Accessory, 20, "名前にアクセサリー系キーワードを検出");
@@ -587,7 +587,7 @@ namespace ImportAutoSorter
                     foreach (var b in smr.bones)
                     {
                         if (b == null) continue;
-                        string bn = b.name.ToLowerInvariant();
+                        string bn = BoneNameForMatch(b.name);
                         if (ContainsAny(bn, LimbOnlyTokens)) { limbOnlyBones++; bodyLimbBones++; }
                         else if (ContainsAny(bn, BodyLimbBoneTokens)) bodyLimbBones++;
                         else if (IsHeadOrHairBone(b, bn)) headBones++;
@@ -619,19 +619,25 @@ namespace ImportAutoSorter
         {
             for (var cur = t; cur != null; cur = cur.parent)
             {
-                string n = cur.name.ToLowerInvariant();
+                string n = BoneNameForMatch(cur.name);
                 if (ContainsAny(n, HeadBoneTokens)) return true;
                 if (ContainsAny(n, BodyLimbBoneTokens)) return false;
             }
             return false;
         }
 
-        private static string BuildNameCorpus(List<string> paths, string packageName)
+        // corpusRoot: 判定テストで選んだフォルダ。その中のパスを「Assets/フォルダ名/…」(インポート直後と同じ形)に見立てる
+        private static string BuildNameCorpus(List<string> paths, string packageName, string corpusRoot = null)
         {
             var tokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (!string.IsNullOrEmpty(packageName)) tokens.Add(packageName);
-            foreach (var p in paths.Take(80))
+            string root = string.IsNullOrEmpty(corpusRoot) ? null : corpusRoot.Replace('\\', '/').TrimEnd('/');
+            string rootLeaf = root != null ? Path.GetFileName(root) : null;
+            foreach (var raw in paths.Take(80))
             {
+                var p = root != null && raw.StartsWith(root + "/", StringComparison.OrdinalIgnoreCase)
+                    ? "Assets/" + rootLeaf + raw.Substring(root.Length)
+                    : raw;
                 var parts = p.Split('/');
                 if (parts.Length >= 2) tokens.Add(parts[1]);
                 if (parts.Length >= 3) tokens.Add(parts[2]);
@@ -641,11 +647,36 @@ namespace ImportAutoSorter
             return string.Join(" ", tokens).ToLowerInvariant();
         }
 
+        // 短い英単語は、語の頭(前が英字でない所)で始まる時だけ当てる。単純な部分一致だと
+        // ear が wear・forearm に、ring が spring に、hat が chat に当たっていた(2026-12-16)
+        private static readonly HashSet<string> WordStartOnlyKeywords = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "acc", "hat", "cap", "ear", "ring", "tex", "eye", "bag",
+        };
+
         private static bool ContainsAny(string text, string[] keywords)
         {
             foreach (var k in keywords)
-                if (text.Contains(k)) return true;
+            {
+                if (WordStartOnlyKeywords.Contains(k) ? ContainsAtWordStart(text, k) : text.Contains(k)) return true;
+            }
             return false;
         }
+
+        private static bool ContainsAtWordStart(string text, string word)
+        {
+            for (int i = text.IndexOf(word, StringComparison.Ordinal); i >= 0; i = text.IndexOf(word, i + 1, StringComparison.Ordinal))
+            {
+                if (i == 0) return true;
+                char prev = text[i - 1];
+                if (!(prev >= 'a' && prev <= 'z') && !(prev >= 'A' && prev <= 'Z')) return true;
+            }
+            return false;
+        }
+
+        // ボーンの名前を比べる形にする。Armature(ルート)は arm の部分一致で腕のボーンと数えられていたので除く。
+        // LeftArm のように語の頭でない arm もあるので、arm 自体は部分一致のまま
+        private static string BoneNameForMatch(string name) =>
+            string.IsNullOrEmpty(name) ? "" : name.ToLowerInvariant().Replace("armature", "");
     }
 }

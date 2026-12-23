@@ -552,10 +552,13 @@ namespace ImportAutoSorter
                         .ToList();
                     foreach (var k in staleKeys) record.Remove(k);
 
+                    // 保存に失敗しても、GUIDだけを残して後で読み直さない。読み直すまでに利用者が編集すると、
+                    // 編集後の内容を「インポートした時の内容」として記録してしまう(2026-12-16)。
+                    // 今回の分は記録しないで捨てる(次のインポートでは記録の無い物として扱われる)
                     if (SaveRecord(record))
                         Debug.Log($"{LogPrefix} 「{packageName}」の{count}件の内容を記録しました（次回のインポートで編集済みかを判定します）");
                     else
-                        shouldClearQueue = false;
+                        Debug.LogWarning($"{LogPrefix} 「{packageName}」の編集判定用の記録を保存できなかったため、今回の記録をスキップしました。");
                 }
             }
             catch (Exception ex)
@@ -717,17 +720,23 @@ namespace ImportAutoSorter
             window.Repaint();
         }
 
-        internal static void SnapLeftOf(EditorWindow importWindow, bool force = false)
+        // guard: 補助画面の側から呼ぶ時は自分を渡す。インポート画面が動いていなければ、補助画面を探す前に戻る
+        // (OnInspectorUpdateから毎秒10回、毎回FindObjectsOfTypeAllで探していた。2026-12-16)
+        internal static void SnapLeftOf(EditorWindow importWindow, bool force = false, ImportAutoSorterGuardWindow guard = null)
         {
-            if (importWindow == null || !HasOpenInstances<ImportAutoSorterGuardWindow>()) return;
-            var guard = Resources.FindObjectsOfTypeAll<ImportAutoSorterGuardWindow>().FirstOrDefault();
-            if (guard == null) return;
+            if (importWindow == null) return;
             var ir = importWindow.position;
             if (!force
                 && Vector2.Distance(lastImportRect.position, ir.position) <= 1f
                 && Vector2.Distance(lastImportRect.size, ir.size) <= 1f)
             {
                 return;
+            }
+            if (guard == null)
+            {
+                if (!HasOpenInstances<ImportAutoSorterGuardWindow>()) return;
+                guard = Resources.FindObjectsOfTypeAll<ImportAutoSorterGuardWindow>().FirstOrDefault();
+                if (guard == null) return;
             }
             lastImportRect = ir;
 
@@ -774,7 +783,7 @@ namespace ImportAutoSorter
             EnsureCategoryCache(session);
 
             EditorGUILayout.LabelField(session.packageName, EditorStyles.boldLabel);
-            EditorGUILayout.HelpBox("外した項目は右のインポート画面で手動で入れ直すこともできます。最後に「Import」を押すまで何も変わりません。", MessageType.None);
+            EditorGUILayout.HelpBox("外した項目は Unity のインポート画面で手動で入れ直すこともできます。最後に「Import」を押すまで何も変わりません。", MessageType.None);
 
             bool nextShared = EditorGUILayout.ToggleLeft("共有ライブラリもインポートする（VPM版より古い版で上書き・二重導入になる場合があります）", session.includeShared);
             if (nextShared != session.includeShared)
@@ -825,7 +834,7 @@ namespace ImportAutoSorter
                 Close();
                 return;
             }
-            SnapLeftOf(session.window, false);
+            SnapLeftOf(session.window, false, this);
             if (EditorApplication.timeSinceStartup < nextFingerprintCheck) return;
             nextFingerprintCheck = EditorApplication.timeSinceStartup + 0.4;
             // セッション参照と全エントリの有効状態ビット列を FNV-1a で軽量ハッシュ化し、同数入れ替えも確実に検知する

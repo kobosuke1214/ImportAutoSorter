@@ -162,7 +162,15 @@ namespace ImportAutoSorter
                 using (new EditorGUILayout.HorizontalScope())
                 {
                     EditorGUILayout.LabelField("移動先フォルダ", GUILayout.Width(95));
-                    targetFolder = ImportAutoSorterGui.DrawFolderSelector(targetFolder, true);
+                    // 手入力・D&D・参照で移動先を変えたら、本体フォルダへの合流の印も外す(ジャンルのボタンと同じ扱い)。
+                    // 外さないと、合流の強調や合流の処理が今の移動先と食い違った(2026-12-16)
+                    var newTarget = ImportAutoSorterGui.DrawFolderSelector(targetFolder, true);
+                    if (!string.Equals(newTarget, targetFolder, StringComparison.Ordinal))
+                    {
+                        targetFolder = newTarget;
+                        usingMatchedBodyTarget = false;
+                        cachedCollisionTarget = null;
+                    }
                 }
 
                 // 同名フォルダ衝突プレビュー＋既存フォルダへの合流（マージ）オプション（移動先が変わった時のみ再計算）
@@ -275,6 +283,8 @@ namespace ImportAutoSorter
 
             EditorGUILayout.Space(6);
             EditorGUILayout.LabelField("インポート上書き保護", EditorStyles.boldLabel);
+            // ここはPC全体の設定(EditorPrefs)なので、プロジェクトの設定ファイルを保存する変更の判定に数えない(2026-12-16)
+            bool changedBeforeGuard = GUI.changed;
             using (new EditorGUILayout.HorizontalScope(EditorStyles.helpBox))
             {
                 bool guardEnabled = EditorGUILayout.ToggleLeft("インポート画面で共有ライブラリ・編集済みファイルのチェックを自動で外す", ImportAutoSorterGuard.Enabled);
@@ -283,6 +293,7 @@ namespace ImportAutoSorter
                 if (GUILayout.Button("記録ファイルを表示", GUILayout.Width(120)))
                     ImportAutoSorterGuard.RevealRecord();
             }
+            GUI.changed = changedBeforeGuard;
 
             EditorGUILayout.Space(8);
             EditorGUILayout.LabelField("ジャンルごとの振り分け先フォルダ", EditorStyles.boldLabel);
@@ -315,7 +326,9 @@ namespace ImportAutoSorter
                         ImportAutoSorterWatcher.UndoLastMove();
                 }
                 GUILayout.FlexibleSpace();
-                if (GUILayout.Button("既定値に戻す", GUILayout.Width(110)))
+                // 全ジャンルの振り分け先がまとめて変わるので、押してすぐ実行せず確認を挟む(2026-12-16)
+                if (GUILayout.Button("既定値に戻す", GUILayout.Width(110))
+                    && EditorUtility.DisplayDialog("Import Auto Sorter", "すべての振り分け先と設定を既定値に戻しますか？", "既定値に戻す", "キャンセル"))
                 {
                     ImportAutoSorterSettings.ResetToDefaults();
                     Repaint();
@@ -352,7 +365,9 @@ namespace ImportAutoSorter
             }
             var guids = AssetDatabase.FindAssets("", new[] { path });
             var assets = guids.Select(AssetDatabase.GUIDToAssetPath).Where(p => !AssetDatabase.IsValidFolder(p)).ToList();
-            var res = ImportAutoSorterClassifier.Classify(assets, Path.GetFileName(path));
+            // 選んだフォルダを、インポート直後と同じ「Assets/フォルダ名/…」に見立てて名前を判定する。
+            // 見立てないと、振り分け済みの親フォルダ名(03_Outfits等)が判定に混ざった(2026-12-16)
+            var res = ImportAutoSorterClassifier.Classify(assets, Path.GetFileName(path), path);
             var scoreLine = string.Join(" / ", res.scores.Where(kv => kv.Value > 0).OrderByDescending(kv => kv.Value).Select(kv => $"{ImportAutoSorterSettings.GenreLabel(kv.Key)}:{kv.Value}"));
             testResultText = $"対象: {path}（{assets.Count}アセット）\n判定: {ImportAutoSorterSettings.GenreLabel(res.genre)}{(ImportAutoSorterSettings.GetRule(res.genre).enabled ? "" : "（設定でオフのため振り分けません）")}\n根拠: {res.reason}\nスコア: {(string.IsNullOrEmpty(scoreLine) ? "0" : scoreLine)}"
                 + (res.warnings.Count > 0 ? "\n注意: " + string.Join(" / ", res.warnings) : "");
@@ -361,6 +376,23 @@ namespace ImportAutoSorter
 
     internal static class ImportAutoSorterGui
     {
+        // パスからフォルダのアセットを引く覚え書き。OnGUIのたびにIsValidFolder・LoadAssetAtPathを呼んでいた(2026-12-16)。
+        // 消された物は取り直す。ドメインリロードで捨てる
+        private static readonly Dictionary<string, DefaultAsset> folderAssetCache = new Dictionary<string, DefaultAsset>(StringComparer.Ordinal);
+        static ImportAutoSorterGui() { AssemblyReloadEvents.beforeAssemblyReload += () => folderAssetCache.Clear(); }
+
+        private static DefaultAsset FolderAssetOf(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return null;
+            if (folderAssetCache.TryGetValue(path, out var cached) && (ReferenceEquals(cached, null) || cached != null)
+                && (cached != null || !AssetDatabase.IsValidFolder(path)))
+                return cached;
+            var asset = AssetDatabase.IsValidFolder(path) ? AssetDatabase.LoadAssetAtPath<DefaultAsset>(path) : null;
+            if (folderAssetCache.Count > 64) folderAssetCache.Clear();
+            folderAssetCache[path] = asset;
+            return asset;
+        }
+
         /// <summary>
         /// フォルダ選択UI: パス手入力(TextField) + フォルダD&amp;D + 二重丸ピッカー(DefaultAsset ObjectField) + 参照ボタン。
         /// まだ存在しないフォルダパスもTextFieldでそのまま指定できる。
@@ -368,9 +400,7 @@ namespace ImportAutoSorter
         internal static string DrawFolderSelector(string currentPath, bool showBrowseButton)
         {
             string path = currentPath ?? "";
-            var folderAsset = !string.IsNullOrEmpty(path) && AssetDatabase.IsValidFolder(path)
-                ? AssetDatabase.LoadAssetAtPath<DefaultAsset>(path)
-                : null;
+            var folderAsset = FolderAssetOf(path);
 
             // パス欄(未作成フォルダも直接入力可。ここへのフォルダD&Dも受ける)
             var textRect = EditorGUILayout.GetControlRect(false, EditorGUIUtility.singleLineHeight, GUILayout.MinWidth(120), GUILayout.ExpandWidth(true));

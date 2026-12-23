@@ -63,7 +63,7 @@ namespace ImportAutoSorter
             AssemblyReloadEvents.beforeAssemblyReload += FlushImportedBuffer;
 
             // スクリプト同梱パッケージで完了直後にドメインリロードが起きた場合も確認画面を再開する
-            if (SessionState.GetBool(KeyPendingComplete, false))
+            if (SessionState.GetBool(KeyPendingComplete, false) || !string.IsNullOrEmpty(SessionState.GetString(KeyCompletedQueue, "")))
                 ScheduleProcessCompletedImport();
         }
 
@@ -227,9 +227,54 @@ namespace ImportAutoSorter
             FlushImportedBuffer();
             if (!string.IsNullOrEmpty(packageName))
                 SessionState.SetString(KeyPackage, packageName);
-            SessionState.SetBool(KeyActive, false);
-            SessionState.SetBool(KeyPendingComplete, true);
+            // 完了したインポートは、作業中の状態(KeyActive等)とは別の待ち行列に移す。次のインポートが始まる時のClearSessionで、
+            // まだ確認画面を出していない前のパッケージ(コンパイルの完了待ち等)を消していた(2026-12-16)
+            EnqueueCompleted(new CompletedImport
+            {
+                package = SessionState.GetString(KeyPackage, ""),
+                preFolders = DeserializeList(SessionState.GetString(KeyPreFolders, "")),
+                preRootFiles = DeserializeList(SessionState.GetString(KeyPreRootFiles, "")),
+                preMatFolders = DeserializeList(SessionState.GetString(KeyPreMatFolders, "")),
+                imported = DeserializeList(SessionState.GetString(KeyImported, "")),
+            });
+            ClearSession();
             ScheduleProcessCompletedImport();
+        }
+
+        private const string KeyCompletedQueue = "ImportAutoSorter.CompletedQueue";
+
+        [Serializable]
+        private class CompletedImport
+        {
+            public string package = "";
+            public List<string> preFolders = new List<string>();
+            public List<string> preRootFiles = new List<string>();
+            public List<string> preMatFolders = new List<string>();
+            public List<string> imported = new List<string>();
+        }
+
+        [Serializable]
+        private class CompletedQueue
+        {
+            public List<CompletedImport> items = new List<CompletedImport>();
+        }
+
+        private static CompletedQueue LoadQueue()
+        {
+            var json = SessionState.GetString(KeyCompletedQueue, "");
+            if (string.IsNullOrEmpty(json)) return new CompletedQueue();
+            try { return JsonUtility.FromJson<CompletedQueue>(json) ?? new CompletedQueue(); }
+            catch (ArgumentException) { return new CompletedQueue(); }
+        }
+
+        private static void SaveQueue(CompletedQueue q) =>
+            SessionState.SetString(KeyCompletedQueue, q.items.Count == 0 ? "" : JsonUtility.ToJson(q));
+
+        private static void EnqueueCompleted(CompletedImport item)
+        {
+            var q = LoadQueue();
+            q.items.Add(item);
+            SaveQueue(q);
         }
 
         private static void ScheduleProcessCompletedImport()
@@ -240,32 +285,48 @@ namespace ImportAutoSorter
 
         private static void ProcessCompletedImportFromSession()
         {
-            if (!SessionState.GetBool(KeyPendingComplete, false)) return;
+            // 前の版の「完了待ち」(作業中のキーに残っている物)は、待ち行列へ移してから扱う
+            if (SessionState.GetBool(KeyPendingComplete, false))
+            {
+                SessionState.SetBool(KeyPendingComplete, false);
+                EnqueueCompleted(new CompletedImport
+                {
+                    package = SessionState.GetString(KeyPackage, ""),
+                    preFolders = DeserializeList(SessionState.GetString(KeyPreFolders, "")),
+                    preRootFiles = DeserializeList(SessionState.GetString(KeyPreRootFiles, "")),
+                    preMatFolders = DeserializeList(SessionState.GetString(KeyPreMatFolders, "")),
+                    imported = DeserializeList(SessionState.GetString(KeyImported, "")),
+                });
+                ClearSession();
+            }
+            var q = LoadQueue();
+            if (q.items.Count == 0) return;
             // 非同期コンパイルやアセット更新の完了を待ってから確認画面を開く（直後のドメインリロードによる消滅を防ぐ）
             if (EditorApplication.isCompiling || EditorApplication.isUpdating)
             {
                 ScheduleProcessCompletedImport();
                 return;
             }
-            var pkg = SessionState.GetString(KeyPackage, "");
-            var preFolders = new HashSet<string>(DeserializeList(SessionState.GetString(KeyPreFolders, "")), StringComparer.OrdinalIgnoreCase);
-            var preRootFiles = new HashSet<string>(DeserializeList(SessionState.GetString(KeyPreRootFiles, "")), StringComparer.OrdinalIgnoreCase);
-            var preMatFolders = new HashSet<string>(DeserializeList(SessionState.GetString(KeyPreMatFolders, "")), StringComparer.OrdinalIgnoreCase);
-            var imported = DeserializeList(SessionState.GetString(KeyImported, ""))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            ClearSession();
+            var item = q.items[0];
+            q.items.RemoveAt(0);
+            SaveQueue(q);
+            if (q.items.Count > 0) ScheduleProcessCompletedImport(); // 残りは次の更新で1つずつ
+
+            var preFolders = new HashSet<string>(item.preFolders ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+            var preRootFiles = new HashSet<string>(item.preRootFiles ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+            var preMatFolders = new HashSet<string>(item.preMatFolders ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
+            var imported = (item.imported ?? new List<string>()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
             if (!ImportAutoSorterSettings.Data.enabled || imported.Count == 0) return;
-            ProcessCompletedImport(pkg, preFolders, preRootFiles, preMatFolders, imported);
+            ProcessCompletedImport(item.package ?? "", preFolders, preRootFiles, preMatFolders, imported);
         }
 
+        // 作業中のインポートの状態だけを消す(完了したインポートの待ち行列 KeyCompletedQueue は消さない)
         private static void ClearSession()
         {
             importedBuffer.Clear();
             importedBufferDirty = false;
             SessionState.SetBool(KeyActive, false);
-            SessionState.SetBool(KeyPendingComplete, false);
             SessionState.SetString(KeyPackage, "");
             SessionState.SetString(KeyPreFolders, "");
             SessionState.SetString(KeyPreRootFiles, "");
@@ -584,7 +645,22 @@ namespace ImportAutoSorter
                 }
             }
 
+            // 移す物が1つも無ければ、フォルダを作る前に止める。作ったフォルダは覚えておき、1件も移せなかった時に片付ける
+            // (以前は先に作り、0件・全件失敗の時に空のフォルダが残った。2026-12-16)
+            if (!sources.Any(s => AssetDatabase.IsValidFolder(NormalizeAssetPath(s)) || File.Exists(NormalizeAssetPath(s))))
+            {
+                errorSummary = "移動対象が見つかりませんでした（すでに移動または削除されている可能性があります）。";
+                return false;
+            }
+            var createdFolders = new List<string>();
+            string firstMissing = FirstMissingFolder(targetFolder);
             EnsureFolder(targetFolder);
+            if (!AssetDatabase.IsValidFolder(targetFolder))
+            {
+                errorSummary = $"移動先フォルダ（{targetFolder}）を作成できませんでした。";
+                return false;
+            }
+            if (firstMissing != null) createdFolders.Add(firstMissing);
 
             string destParent = targetFolder;
             bool hasLooseFiles = sources.Any(s => !AssetDatabase.IsValidFolder(s));
@@ -592,7 +668,13 @@ namespace ImportAutoSorter
             {
                 string safeName = SanitizeFolderName(packageName);
                 string wrapped = AssetDatabase.GenerateUniqueAssetPath($"{targetFolder}/{safeName}");
-                AssetDatabase.CreateFolder(targetFolder, Path.GetFileName(wrapped));
+                if (string.IsNullOrEmpty(AssetDatabase.CreateFolder(targetFolder, Path.GetFileName(wrapped))))
+                {
+                    errorSummary = $"まとめフォルダ（{wrapped}）を作成できませんでした。";
+                    DeleteCreatedFoldersIfEmpty(createdFolders);
+                    return false;
+                }
+                createdFolders.Add(wrapped);
                 destParent = wrapped;
             }
 
@@ -667,10 +749,11 @@ namespace ImportAutoSorter
                         else
                         {
                             string dst = ReserveUniquePath(desired, reservedDest, srcIsFolder);
+                            string srcGuid = AssetDatabase.AssetPathToGUID(normSrc);
                             var err = AssetDatabase.MoveAsset(normSrc, dst);
                             if (string.IsNullOrEmpty(err))
                             {
-                                movedPairs.Add($"{normSrc}\t{dst}");
+                                movedPairs.Add(MoveRecord(normSrc, dst, srcGuid));
                                 if (srcIsFolder) folderDestMap[normSrc] = dst;
                             }
                             else
@@ -686,8 +769,9 @@ namespace ImportAutoSorter
                     AssetDatabase.Refresh();
                 }
 
-                // 第1フェーズで本体移動が全件失敗した場合は第2フェーズ（先行マテリアル合流）を実行しない
-                bool phase1Succeeded = movedPairs.Count > 0 || (alreadyAtDestCount > 0 && errors.Count == 0);
+                // 第1フェーズが1件でも失敗した場合は第2フェーズ（先行マテリアル合流）を実行しない。
+                // 以前は1件でも移せたら進み、本体だけ元の場所・マテリアルだけ移動先に分かれていた(2026-12-16)
+                bool phase1Succeeded = errors.Count == 0 && (movedPairs.Count > 0 || alreadyAtDestCount > 0);
                 if (phase1Succeeded && !string.IsNullOrEmpty(priorMaterialFolder))
                 {
                     var normPrior = NormalizeAssetPath(priorMaterialFolder);
@@ -732,12 +816,15 @@ namespace ImportAutoSorter
                             {
                                 if (AssetDatabase.IsValidFolder(priorDest) || Directory.Exists(priorDest))
                                 {
-                                    MoveFolderContentsMerge(normPrior, priorDest, movedPairs, errors, emptyFoldersToClean, priorReserved);
+                                    // 先に入れていたマテリアルのフォルダは今回のインポートより前から有る物なので、空になっても消さない
+                                    // (フォルダのGUIDを残す。2026-12-16)。空のフォルダのリストは捨てる
+                                    MoveFolderContentsMerge(normPrior, priorDest, movedPairs, errors, new List<string>(), priorReserved);
                                 }
                                 else
                                 {
+                                    string priorGuid = AssetDatabase.AssetPathToGUID(normPrior);
                                     var err = AssetDatabase.MoveAsset(normPrior, priorDest);
-                                    if (string.IsNullOrEmpty(err)) movedPairs.Add($"{normPrior}\t{priorDest}");
+                                    if (string.IsNullOrEmpty(err)) movedPairs.Add(MoveRecord(normPrior, priorDest, priorGuid));
                                     else errors.Add($"{normPrior} → {priorDest}: {err}");
                                 }
                             }
@@ -766,7 +853,7 @@ namespace ImportAutoSorter
                                     && Directory.GetFiles(dir).All(f => f.EndsWith(".meta", StringComparison.OrdinalIgnoreCase))
                                     && Directory.GetDirectories(dir).Length == 0)
                                 {
-                                    AssetDatabase.DeleteAsset(dir);
+                                    if (!AssetDatabase.DeleteAsset(dir)) errors.Add($"空フォルダ削除失敗 ({dir})");
                                 }
                             }
                             catch (Exception ex)
@@ -791,6 +878,9 @@ namespace ImportAutoSorter
                     Debug.Log($"[ImportAutoSorter] {movedPairs.Count}件を {destParent} へ移動しました。");
                 }
             }
+
+            // 1件も移せなかった時は、この処理で作ったフォルダ(中が空の物)だけを片付ける
+            if (movedPairs.Count == 0) DeleteCreatedFoldersIfEmpty(createdFolders);
 
             if (errors.Count > 0)
             {
@@ -924,11 +1014,12 @@ namespace ImportAutoSorter
                 }
                 else
                 {
+                    string subGuid = AssetDatabase.AssetPathToGUID(normSub);
                     var err = AssetDatabase.MoveAsset(normSub, targetSub);
                     if (string.IsNullOrEmpty(err))
                     {
                         reservedDest.Add(targetSub);
-                        movedPairs.Add($"{normSub}\t{targetSub}");
+                        movedPairs.Add(MoveRecord(normSub, targetSub, subGuid));
                     }
                     else
                     {
@@ -944,12 +1035,54 @@ namespace ImportAutoSorter
                 var leaf = Path.GetFileName(normFile);
                 if (IsUnityIgnoredEntry(leaf)) continue;
                 var targetFile = ReserveUniquePath($"{dstFolder}/{leaf}", reservedDest);
+                string fileGuid = AssetDatabase.AssetPathToGUID(normFile);
                 var err = AssetDatabase.MoveAsset(normFile, targetFile);
-                if (string.IsNullOrEmpty(err)) movedPairs.Add($"{normFile}\t{targetFile}");
+                if (string.IsNullOrEmpty(err)) movedPairs.Add(MoveRecord(normFile, targetFile, fileGuid));
                 else errors.Add($"{normFile} → {targetFile}: {err}");
             }
 
             emptyFolders.Add(srcFolder);
+        }
+
+        // path までの途中で、まだ無い一番上のフォルダ(全部あればnull)
+        private static string FirstMissingFolder(string path)
+        {
+            var norm = NormalizeAssetPath(path);
+            if (string.IsNullOrEmpty(norm) || AssetDatabase.IsValidFolder(norm)) return null;
+            var parts = norm.Split('/');
+            string cur = parts[0];
+            for (int i = 1; i < parts.Length; i++)
+            {
+                cur += "/" + parts[i];
+                if (!AssetDatabase.IsValidFolder(cur)) return cur;
+            }
+            return null;
+        }
+
+        // この処理で作ったフォルダを、中が空(.metaだけ・空のサブフォルダだけ)の時に限って消す。新しい物から順に
+        private static void DeleteCreatedFoldersIfEmpty(List<string> created)
+        {
+            for (int i = created.Count - 1; i >= 0; i--)
+            {
+                var dir = created[i];
+                if (!AssetDatabase.IsValidFolder(dir) || !Directory.Exists(dir)) continue;
+                bool empty = Directory.GetFiles(dir, "*", SearchOption.AllDirectories).All(f => f.EndsWith(".meta", StringComparison.OrdinalIgnoreCase));
+                if (empty && !AssetDatabase.DeleteAsset(dir))
+                    Debug.LogWarning($"[ImportAutoSorter] 空フォルダを削除できませんでした（{dir}）");
+            }
+        }
+
+        // 移動の記録は「移動元\t移動先\t移動した物のGUID」。MoveAssetはGUIDを変えないので、
+        // 元に戻す時に移動先の物が同じGUIDかを確かめられる(2026-12-16)
+        private static string MoveRecord(string src, string dst, string guid) => $"{src}\t{dst}\t{guid}";
+
+        private static bool TryParseMoveRecord(string line, out string orig, out string moved, out string guid)
+        {
+            var parts = line.Split('\t');
+            orig = parts.Length >= 2 ? parts[0] : null;
+            moved = parts.Length >= 2 ? parts[1] : null;
+            guid = parts.Length >= 3 ? parts[2] : "";
+            return parts.Length == 2 || parts.Length == 3;
         }
 
         internal static bool UndoLastMove()
@@ -965,9 +1098,8 @@ namespace ImportAutoSorter
             var parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var line in lines)
             {
-                var parts = line.Split('\t');
-                if (parts.Length != 2) continue;
-                string origParent = Path.GetDirectoryName(parts[0])?.Replace('\\', '/') ?? "Assets";
+                if (!TryParseMoveRecord(line, out var origPath, out _, out _)) continue;
+                string origParent = Path.GetDirectoryName(origPath)?.Replace('\\', '/') ?? "Assets";
                 if (IsValidAssetsFolderPath(origParent)) parents.Add(origParent);
             }
             foreach (var p in parents.OrderBy(x => x.Length)) EnsureFolder(p);
@@ -984,10 +1116,21 @@ namespace ImportAutoSorter
                 for (int i = lines.Count - 1; i >= 0; i--)
                 {
                     var line = lines[i];
-                    var parts = line.Split('\t');
-                    if (parts.Length != 2) continue;
-                    string orig = parts[0];
-                    string moved = parts[1];
+                    if (!TryParseMoveRecord(line, out var orig, out var moved, out var guid)) continue;
+
+                    // 移動した物と同じ物か、GUIDで確かめてから戻す。違う物(移動先に別のアセットが置かれた等)や、
+                    // GUIDの無い古い形の記録は戻さない。戻せない子があるので、その親フォルダも下で保留になる
+                    string nowGuid = AssetDatabase.AssetPathToGUID(moved);
+                    if (string.IsNullOrEmpty(guid) || string.IsNullOrEmpty(nowGuid) || nowGuid != guid)
+                    {
+                        failedMovedPaths.Add(moved);
+                        errors.Add(string.IsNullOrEmpty(guid)
+                            ? $"{moved}: 移動時のGUIDが記録されていない古い履歴のため、復元を見送りました。"
+                            : string.IsNullOrEmpty(nowGuid)
+                                ? $"{moved}: 移動先にアセットが見つからないため復元をスキップしました（すでに移動または削除されている可能性があります）。"
+                                : $"{moved}: 移動先に別のアセットが置かれているため復元をスキップしました。");
+                        continue;
+                    }
 
                     // 配下の子パスの復元に失敗している親フォルダは、パス整合性を保つため復元を保留する
                     if (failedMovedPaths.Any(fp => fp.StartsWith(moved + "/", StringComparison.OrdinalIgnoreCase)))
