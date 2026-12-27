@@ -34,6 +34,13 @@ namespace ImportAutoSorter
             ("Assets/VRCSDK/", new[] { "com.vrchat.avatars", "com.vrchat.worlds" }),
         };
 
+        // アバターや衣装の.unitypackageによく同梱される共有ライブラリ(パッケージIDの先頭)。
+        // VPMを使わず手で入れた人の版は管理の記録に無いので、IDで守る。無いと、同梱の古い版で上書きされて新旧が混ざる(2026-12-27、インポート画面で再現)
+        private static readonly string[] SharedPackagePrefixes =
+        {
+            "com.vrchat.", "jp.lilxyzw.", "com.poiyomi.", "nadena.dev.", "com.anatawa12.", "com.vrcfury.",
+        };
+
         private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
         private const BindingFlags Public = BindingFlags.Instance | BindingFlags.Public;
 
@@ -251,6 +258,7 @@ namespace ImportAutoSorter
             var record = LoadRecord();
             var libInstalledCache = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
             var registeredPackages = GetRegisteredPackageNames();
+            var managedPackages = GetManagedPackages();
             var hashBuffer = new byte[64 * 1024];
             var result = new List<Entry>();
             bool sawProjectSettings = false;
@@ -281,7 +289,7 @@ namespace ImportAutoSorter
                     item = item, guid = guid, destination = destination, existing = existing,
                     hasRecord = hasModernRecord,
                 };
-                if (IsShared(exists ? existing : destination, exists, libInstalledCache, registeredPackages) && (!exists || changed))
+                if (IsShared(exists ? existing : destination, exists, libInstalledCache, registeredPackages, managedPackages) && (!exists || changed))
                 {
                     entry.category = Category.Shared;
                 }
@@ -337,9 +345,16 @@ namespace ImportAutoSorter
                 : Category.Edited;
         }
 
-        private static bool IsShared(string path, bool exists, Dictionary<string, bool> cache, HashSet<string> registeredPackages)
+        private static bool IsShared(string path, bool exists, Dictionary<string, bool> cache, HashSet<string> registeredPackages, Func<string, bool> managedPackages)
         {
-            if (path.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase)) return true;
+            if (path.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase))
+            {
+                // Packages直下のファイル(manifest.json等)は、プロジェクト自身の設定なので守る
+                int slash = path.IndexOf('/', "Packages/".Length);
+                if (slash < 0) return true;
+                var id = path.Substring("Packages/".Length, slash - "Packages/".Length);
+                return SharedPackagePrefixes.Any(p => id.StartsWith(p, StringComparison.OrdinalIgnoreCase)) || managedPackages(id);
+            }
             foreach (var (folder, packageIds) in SharedFolders)
             {
                 if (!path.StartsWith(folder, StringComparison.OrdinalIgnoreCase)) continue;
@@ -353,6 +368,48 @@ namespace ImportAutoSorter
             }
             return false;
         }
+
+        // VCC・ALCOM(vpm-manifest.json)かUnityのPackage Managerが管理しているパッケージか。
+        // ほかの物(.unitypackageで配る、自分のPackagesフォルダを持つツール)まで外すと、新規では入らず、更新では古いまま残る(2026-12-27、インポート画面で確認)。
+        // 判定はパッケージ単位。ファイル単位にすると、更新で新しいファイルだけが入って混ざる
+        private static Func<string, bool> GetManagedPackages()
+        {
+            const string vpmPath = "Packages/vpm-manifest.json";
+            string vpm = null;
+            bool unreadable = false;
+            try
+            {
+                if (File.Exists(vpmPath))
+                {
+                    vpm = File.ReadAllText(vpmPath);
+                    unreadable = JsonUtility.FromJson<VpmManifest>(vpm) == null;
+                }
+            }
+            catch
+            {
+                unreadable = true;
+            }
+            var byUnity = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (var pkg in UnityEditor.PackageManager.PackageInfo.GetAllRegisteredPackages())
+                    if (pkg.source != UnityEditor.PackageManager.PackageSource.Embedded) byUnity.Add(pkg.name);
+            }
+            catch
+            {
+                unreadable = true;
+            }
+            return id => byUnity.Contains(id)
+                // gitで開発中のパッケージは、コミットしていない変更を上書きしない
+                || Directory.Exists(Path.Combine("Packages", id, ".git")) || File.Exists(Path.Combine("Packages", id, ".git"))
+                // 管理の記録を読めない時は、前と同じく、今ある物を守る
+                || unreadable && Directory.Exists(Path.Combine("Packages", id))
+                || vpm != null && System.Text.RegularExpressions.Regex.IsMatch(vpm, "\"" + System.Text.RegularExpressions.Regex.Escape(id) + "\"\\s*:", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        }
+
+        // 中身は読まない。JSONとして読めるかを確かめるためだけの型
+        [Serializable]
+        private class VpmManifest { }
 
         private static HashSet<string> GetRegisteredPackageNames()
         {

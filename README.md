@@ -35,7 +35,7 @@ VRChat アバター改変向けの Unity エディタ拡張です。`.unitypacka
 
 ### 2. インポート時の上書き保護
 - Unity の `Import Unity Package` 画面が開くと、すぐ左隣に補助ウィンドウが表示され、以下のファイルのチェックを既定で外します。
-  - **共有ライブラリ**：`Packages/` 配下や導入済みの `lilToon` / `Poiyomi` / `VRCSDK` など
+  - **共有ライブラリ**：VCC・ALCOM や Unity の Package Manager で管理しているパッケージ、`VRCSDK` / `lilToon` / `Poiyomi` / `Modular Avatar` など、`Packages/` 直下の `manifest.json` など
   - **編集済みファイル**：前回インポートした内容から手元で変更されているファイル（SHA-1 ハッシュで照合）
 - 外した項目は補助画面のトグルや Unity のインポート画面から入れ直すことができ、インポート画面が閉じると補助画面も自動で閉じます。
 
